@@ -102,7 +102,8 @@ alias la='ls -lah'
 alias lt='lsd --tree -la'
 
 alias ipy='ipython'
-alias nv='nvim'
+[[ -n "$KITTY_SSH" ]] && alias nv='kitten edit-in-kitty'
+command -v nvim >/dev/null && alias nv='nvim'
 alias lg='lazygit'
 alias d='devc'
 
@@ -131,6 +132,35 @@ if command -v yazi &>/dev/null; then
     IFS= read -r -d '' cwd <"$tmp"
     [ "$cwd" != "$PWD" ] && [ -d "$cwd" ] && builtin cd -- "$cwd"
     rm -f -- "$tmp"
+  }
+fi
+
+# Browse a remote dir in the local yazi via sshfs, like `kitten edit-in-kitty`
+if [[ -n "$KITTY_SSH" ]]; then
+  function y() {
+    local target saved line
+    target="$(realpath -- "${1:-.}")" || return 1
+    # Picked up by the local kitty watcher yazi_in_kitty.py, then unset again
+    printf '\e]1337;SetUserVar=yazi_in_kitty=%s\a\e]1337;SetUserVar=yazi_in_kitty\a' \
+      "$(printf %s "$target" | base64 | tr -d '\n')"
+
+    # While yazi runs, kitty types status lines into this terminal:
+    #   p <base64 dir>  yazi changed dir: report it, so new kitty windows open there
+    #   c <base64 dir>  yazi quit with this dir: cd into it
+    #   x               done
+    saved="$(stty -g)"
+    stty -echo
+    trap 'stty "$saved"' INT
+    while IFS= read -r line; do
+      case "$line" in
+      "p "*) printf '\e]7;kitty-shell-cwd://%s%s\a' "$HOSTNAME" "$(printf %s "${line#p }" | base64 -d)" ;;
+      "c "*) builtin cd -- "$(printf %s "${line#c }" | base64 -d)" ;;
+      x) break ;;
+      esac
+    done
+    trap - INT
+    stty "$saved"
+    printf '\e]7;kitty-shell-cwd://%s%s\a' "$HOSTNAME" "$PWD"
   }
 fi
 
@@ -187,7 +217,7 @@ bind '"^H": backward-kill-word'
 
 # Fancy prompt, if available
 if command -v oh-my-posh >/dev/null; then
-  if [[ ! -z "$KITTY_SSH" ]]; then
+  if [[ -n "$KITTY_SSH" ]]; then
     export OMP_CONFIG_PATH=~/.kitty_dotfiles/.omp-main.yml
   else
     export OMP_CONFIG_PATH=~/.omp-main.yml

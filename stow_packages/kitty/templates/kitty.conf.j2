@@ -7,17 +7,21 @@ listen_on unix:/tmp/kitty
 shell_integration enabled
 clipboard_control write-clipboard read-clipboard
 
-{% if FORCE_ZSH == "yes" -%}
-### Dynamically selected if FORCE_ZSH=yes
-shell zsh
-{%- endif %}
-
 # Make brew binaries available to programs launched directly by kitty (without a shell)
 {% if OS_TYPE == "macos" -%}
 env PATH=/opt/homebrew/bin:/opt/homebrew/sbin:${PATH}
 {%- else -%}
 env PATH=/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:${PATH}
 {%- endif %}
+
+{% if FORCE_ZSH == "yes" -%}
+### Dynamically selected if FORCE_ZSH=yes
+shell zsh
+{%- endif %}
+editor nvim
+
+# Lets remote shells open their cwd in a local yazi via sshfs (yazi-in-kitty)
+watcher yazi_in_kitty.py
 
 enable_audio_bell no
 visual_bell_duration 0.0
