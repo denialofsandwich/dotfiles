@@ -15,3 +15,4 @@ vim.g.mapleader = " "
 vim.g.maplocalleader = "ü"
 vim.opt.conceallevel = 0
 vim.opt.exrc = true
+vim.opt.relativenumber = false
