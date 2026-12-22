@@ -3,6 +3,7 @@
 
 brew_manage zsh lsd ripgrep bat zoxide fzf
 stow_manage_simple ~
+stow_manage_simple ~/.env_scripts env_scripts
 
 if [[ "$MODE" == "install" ]]; then
   ZINIT_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/zinit/zinit.git"

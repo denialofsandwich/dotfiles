@@ -48,8 +48,7 @@ IMAGE = "dotfiles-dev:latest"
 EXTENDED_IMAGE = "dotfiles-dev-ext"
 CONTAINER_HOME = PurePosixPath("/home/dev")
 
-# Mounted read-only, so the container can't tamper with them
-LOCAL_ENV = ".local_env"
+# The project's ones are mounted read-only, so the container can't tamper with them
 GIT_DIR = ".git"
 CONFIG_FILE = "devc.yaml"
 
@@ -546,7 +545,7 @@ NamespaceName = Annotated[str, AfterValidator(_check_volume_name)]
 
 
 class ConfigFile(BaseModel):
-    """A config file, the global one or <project>/.local_env/devc.yaml.
+    """A config file, the global one or <project>/devc.yaml.
 
     The settings for a namespace are its section layered on top of the default. Its
     mounts, ports, env and dockerfile replace those of the default, which an anchor
@@ -711,12 +710,8 @@ class Project:
         return f"{self.path.name}:{self.namespace}"
 
     @property
-    def local_env(self) -> Path:
-        return self.path / LOCAL_ENV
-
-    @property
     def config_file(self) -> Path:
-        return self.local_env / CONFIG_FILE
+        return self.path / CONFIG_FILE
 
     @property
     def git_dir(self) -> Path:
@@ -745,11 +740,13 @@ class Project:
 
 
 def prepare_container(project: Project, config: Config) -> tuple[str, str]:
-    """Create the local env, the git dir and the volumes, returning the image's user."""
-    # Both are mounted read-only, so they must exist for the mount to succeed
-    for path in (project.local_env, project.git_dir):
-        if not (path.exists() or path.is_symlink()):
-            path.mkdir()
+    """Create the config file, the git dir and the volumes, returning the image's user."""
+    # Both are mounted read-only, so they must exist for the mount to succeed.
+    # Otherwise the container could create a config with mounts of its choice
+    if not (project.config_file.exists() or project.config_file.is_symlink()):
+        project.config_file.touch()
+    if not (project.git_dir.exists() or project.git_dir.is_symlink()):
+        project.git_dir.mkdir()
     uid, gid = image_user()
 
     # Created up front rather than by `podman run`, to carry the labels
@@ -850,7 +847,7 @@ def container_args(
         "--security-opt=no-new-privileges",
         *git_safe_directory_args([project.path, *(m.target for m in config.bind_mounts)]),
         "-v", f"{project.path}:{project.path}:z",
-        "-v", f"{project.local_env}:{project.local_env}:ro,z",
+        "-v", f"{project.config_file}:{project.config_file}:ro,z",
         "-v", f"{project.git_dir}:{project.git_dir}:ro,z",
     ]  # fmt: skip
     for mount in config.mounts:

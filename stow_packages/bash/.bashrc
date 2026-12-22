@@ -190,16 +190,11 @@ else
   start_agent
 fi
 
-# Host specific scripts that should not be versioned
+# Optional scripts: the ones of the env_scripts stow package and host specific ones
 if [[ -d ~/.env_scripts ]]; then
   for script in ~/.env_scripts/*.sh; do
     source $script
   done
-fi
-
-# Scripts that should activate automatically in specific directories
-if [[ -f ".local_env/activate.sh" ]]; then
-  source .local_env/activate.sh
 fi
 
 # Fix prompt command, which may break if something strange is happening in /etc/bash.bashrc

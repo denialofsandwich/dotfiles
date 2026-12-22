@@ -39,7 +39,8 @@ USER $USERNAME
 WORKDIR /home/$USERNAME
 
 ENV HOME=/home/$USERNAME \
-    DEVC_HISTORY_DIR=/home/$USERNAME/.local/state
+    DEVC_HISTORY_DIR=/home/$USERNAME/.local/state \
+    LOCAL_ENV_AUTO_TRUST=1
 
 ENV PATH="/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/home/$USERNAME/.local/bin:${PATH}" \
     MODULE_GROUP=devc_ide
