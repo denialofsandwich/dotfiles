@@ -69,3 +69,5 @@ customCommands:
     context: "commits"
     command: 'nvim --server "$NVIM" --remote-send "<C-\><C-n>:close<CR>:DiffviewOpen {{.SelectedCommit.Hash}}..HEAD<CR>"'
     description: "Diffview: Commit vs HEAD"
+update:
+  method: never
