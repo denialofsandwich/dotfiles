@@ -9,7 +9,7 @@ from kitty.child import environ_of_process
 from kitty.window import Window
 
 PROJECT_ENV = "DEVC_PROJECT"
-NAMESPACE_ENV = "DEVC_NAMESPACE"
+POD_ENV = "DEVC_POD"
 WORKDIR_ENV = "DEVC_WORKDIR"
 
 
@@ -55,5 +55,5 @@ def handle_result(
         "--env", f"PATH={path}",
         shutil.which("devc", path=path) or "devc",
         "--project", project,
-        "--namespace", env.get(NAMESPACE_ENV, "main"),
+        "--pod", env.get(POD_ENV, "default"),
     )  # fmt: skip

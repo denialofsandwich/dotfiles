@@ -163,7 +163,7 @@ CASE_SENSITIVE="true"
 
 # History
 HISTSIZE=5000
-HISTFILE="${DEVC_HISTORY_DIR:-$HOME}/.zsh_history"
+HISTFILE="${OVERRIDE_HISTDIR:-$HOME}/.zsh_history"
 SAVEHIST=$HISTSIZE
 HISTDUP=erase
 setopt appendhistory

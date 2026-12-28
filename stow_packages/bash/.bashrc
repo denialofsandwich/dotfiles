@@ -31,7 +31,7 @@ shopt -s histappend
 # for setting history length see HISTSIZE and HISTFILESIZE in bash(1)
 HISTSIZE=1000
 HISTFILESIZE=2000
-HISTFILE="${DEVC_HISTORY_DIR:-$HOME}/.bash_history"
+HISTFILE="${OVERRIDE_HISTDIR:-$HOME}/.bash_history"
 
 # check the window size after each command and, if necessary,
 # update the values of LINES and COLUMNS.

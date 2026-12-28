@@ -3,8 +3,9 @@
 # requires-python = ">=3.11"
 # dependencies = ["pydantic>=2", "pyyaml>=6", "typer>=0.12"]
 # ///
-"""Run a command (default: zsh) inside a per-project dev container."""
+"""Run a command (default: the image's) inside a per-project dev container."""
 
+import difflib
 import fcntl
 import hashlib
 import json
@@ -42,14 +43,15 @@ from pydantic import (
     model_validator,
 )
 
-IMAGE = "dotfiles-dev:latest"
-# Built on top of IMAGE from the configured Dockerfile instructions, one per project
-# and namespace, tagged like the volumes
+# Built from the `build` section of a pod, one per context, Dockerfile and target
+BUILT_IMAGE = "localhost/devc-build"
+# Built on top of the pod's image from its configured steps, one per project and pod
 EXTENDED_IMAGE = "dotfiles-dev-ext"
 CONTAINER_HOME = PurePosixPath("/home/dev")
 
-# The project's ones are mounted read-only, so the container can't tamper with them
+# The project's one is mounted read-only, so the container can't tamper with it
 GIT_DIR = ".git"
+# Writable for the container, but changes need to be approved, see ensure_trusted
 CONFIG_FILE = "devc.yaml"
 
 GLOBAL_CONFIG_FILE = (
@@ -58,22 +60,33 @@ GLOBAL_CONFIG_FILE = (
     / CONFIG_FILE
 )
 
+# The approved pod configs. Outside of the project, so a container can't tamper with them
+TRUST_DIR = (
+    Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    / "devc"
+    / "trust"
+)
 
-DEFAULT_NAMESPACE = "main"
-NAMESPACE_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+# The alias or pod to use if none is given
+DEFAULT_POD = "default"
+NAME_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 
-# Set on containers, volumes and extended images, so projects can be listed
+# Set on containers and extended images
 PROJECT_LABEL = "devc.project"
-NAMESPACE_LABEL = "devc.namespace"
+# Set on containers, extended images and the volumes of persistent mounts
+POD_LABEL = "devc.pod"
 MICROVM_LABEL = "devc.microvm"
-# Set on extended images, the ID of the base image and the hash of the instructions
-# they were built from, to tell when they are outdated
+# Set on the volumes of shared mounts, which don't belong to a pod
+SHARED_LABEL = "devc.shared"
+# Set on extended images, the ID of the base image they were built from, to tell when
+# they are outdated
 BASE_IMAGE_LABEL = "devc.base"
+# Set on built and extended images, the hash of their Dockerfile or steps, likewise
 INSTRUCTIONS_LABEL = "devc.instructions"
 
 # Set on the host-side podman exec, must match stow_packages/kitty/configs/devc_window.py
 PROJECT_ENV = "DEVC_PROJECT"
-NAMESPACE_ENV = "DEVC_NAMESPACE"
+POD_ENV = "DEVC_POD"
 WORKDIR_ENV = "DEVC_WORKDIR"
 
 KRUN_RUNTIME = "krun"
@@ -146,62 +159,94 @@ def ensure_podman_machine() -> None:
         podman("machine", "start")
 
 
-def ensure_image(build: bool) -> None:
-    if not build and podman("image", "exists", IMAGE, check=False).returncode == 0:
+def image_id(image: str) -> str:
+    """The ID of a local image, empty if it doesn't exist."""
+    return podman_output("image", "inspect", "--format", "{{.Id}}", image)
+
+
+def image_labels(image: str) -> dict[str, str]:
+    labels = podman_output("image", "inspect", "--format", "{{json .Labels}}", image)
+    return json.loads(labels or "null") or {}
+
+
+def text_digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def ensure_base_image(config: "Config", build: bool) -> None:
+    """Pull or build the pod's image, if missing or its Dockerfile has changed.
+
+    The previous one is left untagged, as the extended image may still be based on it.
+    """
+    image = config.base_image
+    old_id = image_id(image)
+    if config.build is None:
+        if build or not old_id:
+            info(f"Pulling image {image}...")
+            podman("pull", image)
         return
-    script_dir = Path(__file__).resolve().parent
-    dotfiles_root = Path(
-        subprocess.run(
-            ["git", "-C", script_dir, "rev-parse", "--show-toplevel"],
-            check=True,
-            text=True,
-            capture_output=True,
-        ).stdout.strip()
-    )
-    info(f"Building image {IMAGE}...")
-    podman(
-        "build",
-        "-t",
-        IMAGE,
-        "-f",
-        str(dotfiles_root / "Dockerfile"),
-        str(dotfiles_root),
-    )
+
+    digest = text_digest(config.build.content)
+    if (
+        not build
+        and old_id
+        and image_labels(image).get(INSTRUCTIONS_LABEL) == digest
+    ):  # fmt: skip
+        return
+    info(f"Building image {image}...")
+    with tempfile.TemporaryDirectory() as tmp:
+        # Built from the content that was approved, the file may have changed since
+        containerfile = Path(tmp) / "Containerfile"
+        containerfile.write_text(config.build.content)
+        podman(
+            "build",
+            "--label", f"{INSTRUCTIONS_LABEL}={digest}",
+            *(["--target", config.build.target] if config.build.target else []),
+            "-t", image, "-f", str(containerfile), str(config.build.source),
+        )  # fmt: skip
+
+
+def remove_outdated_image(image: str, old_id: str) -> None:
+    """Remove the previous version of an image, left untagged by a newer one."""
+    # The same if nothing has changed
+    if not old_id or old_id == image_id(image):
+        return
+    # It may have another tag, e.g. of its version, which removing by ID would delete
+    tags = podman_output("image", "inspect", "--format", "{{len .RepoTags}}", old_id)
+    if tags == "0":
+        # Fails while a container or another image still uses it
+        podman_quiet("rmi", old_id)
 
 
 def extended_image(project: "Project", config: "Config") -> str:
     """The image to run, the base one if the config doesn't extend it."""
-    if not config.dockerfile:
-        return IMAGE
+    if not config.steps:
+        return config.base_image
     return project.extended_image
 
 
-def instructions_digest(config: "Config") -> str:
-    return hashlib.sha256("\n".join(config.dockerfile).encode()).hexdigest()[:16]
-
-
 def extended_dockerfile(config: "Config") -> str:
-    """The Dockerfile of the extended image, the config's instructions on top of the base.
+    """The Dockerfile of the extended image, the config's steps on top of the base.
 
-    Ending as the base image's user, so instructions can switch to root to install
-    packages, without the container running as root.
+    Ending as the base image's user, so steps can switch to root to install packages,
+    without the container running as root.
     """
-    user = podman_output("image", "inspect", "--format", "{{.Config.User}}", IMAGE)
+    base = config.base_image
+    user = podman_output("image", "inspect", "--format", "{{.Config.User}}", base)
     return "\n".join(
-        [f"FROM {IMAGE}", *config.dockerfile, *([f"USER {user}"] if user else []), ""]
+        [f"FROM {base}", *config.steps, *([f"USER {user}"] if user else []), ""]
     )
 
 
 def ensure_extended_image(project: "Project", config: "Config", build: bool) -> None:
-    """Build the extended image, if missing or outdated in its base image or instructions."""
-    image = extended_image(project, config)
-    if image == IMAGE:
+    """Build the extended image, if missing or outdated in its base image or steps."""
+    if not config.steps:
         return
-    base_id = podman_output("image", "inspect", "--format", "{{.Id}}", IMAGE)
-    digest = instructions_digest(config)
-    old_id = podman_output("image", "inspect", "--format", "{{.Id}}", image)
-    labels = podman_output("image", "inspect", "--format", "{{json .Labels}}", image)
-    built = json.loads(labels or "null") or {}
+    image = project.extended_image
+    base_id = image_id(config.base_image)
+    digest = text_digest("\n".join(config.steps))
+    old_id = image_id(image)
+    built = image_labels(image)
     if (
         not build
         and built.get(BASE_IMAGE_LABEL) == base_id
@@ -209,7 +254,7 @@ def ensure_extended_image(project: "Project", config: "Config", build: bool) -> 
     ):
         return
     info(f"Building image {image}...")
-    # An empty build context, the instructions can't COPY from the host
+    # An empty build context, the steps can't COPY from the host
     with tempfile.TemporaryDirectory() as context:
         containerfile = Path(context) / "Containerfile"
         containerfile.write_text(extended_dockerfile(config))
@@ -220,19 +265,15 @@ def ensure_extended_image(project: "Project", config: "Config", build: bool) -> 
             "--label", f"{INSTRUCTIONS_LABEL}={digest}",
             "-t", image, "-f", str(containerfile), context,
         )  # fmt: skip
-    # Left untagged by the build, unless it was fully cached. Fails while a running
-    # container still uses it, --prune removes it later
-    new_id = podman_output("image", "inspect", "--format", "{{.Id}}", image)
-    if old_id and old_id != new_id:
-        podman_quiet("rmi", old_id)
+    remove_outdated_image(image, old_id)
 
 
-def image_user() -> tuple[str, str]:
+def image_user(image: str) -> tuple[str, str]:
     """Return the (uid, gid) of the image's default user."""
     output = podman(
         "run",
         "--rm",
-        IMAGE,
+        image,
         "sh",
         "-c",
         'echo "$(id -u) $(id -g)"',
@@ -240,6 +281,12 @@ def image_user() -> tuple[str, str]:
     ).stdout
     uid, gid = output.split()
     return uid, gid
+
+
+def image_command(image: str) -> list[str]:
+    """The default command of a local image, its `CMD`."""
+    output = podman_output("image", "inspect", "--format", "{{json .Config.Cmd}}", image)
+    return json.loads(output or "null") or ["sh"]
 
 
 def is_running(container: str) -> bool:
@@ -267,15 +314,6 @@ def _check_mount_destination(entry: Path, info: ValidationInfo) -> Path:
     return dest
 
 
-def _check_mount_source(entry: Path, info: ValidationInfo) -> Path:
-    """Turn a mount path into an absolute path, relative to the project."""
-    dest = _check_mount_destination(entry, info)
-    source = dest.resolve()
-    if not source.exists():
-        raise ValueError(f"mount path does not exist: {dest}")
-    return dest
-
-
 def _check_container_path(entry: Path, info: ValidationInfo) -> PurePosixPath:
     """Turn a container path into an absolute path, with ~ as the container's home."""
     project: Path = info.context["project"]
@@ -296,12 +334,16 @@ def _check_container_path(entry: Path, info: ValidationInfo) -> PurePosixPath:
     return path
 
 
-def _check_volume_name(name: str) -> str:
-    if not NAMESPACE_PATTERN.fullmatch(name):
+def _check_name(name: str) -> str:
+    if not NAME_PATTERN.fullmatch(name):
         raise ValueError(
             "must start with a letter or digit, followed by letters, digits, '_', '.' or '-'"
         )
     return name
+
+
+# Of a pod, alias or volume
+Name = Annotated[str, AfterValidator(_check_name)]
 
 
 class BindMount(BaseModel):
@@ -310,11 +352,12 @@ class BindMount(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     # Absolute or relative to the project, mounted at the same path in the container
-    path: Annotated[Path, AfterValidator(_check_mount_source)]
+    path: Annotated[Path, AfterValidator(_check_mount_destination)]
     destination: Annotated[Path | None, AfterValidator(_check_mount_destination)] = None
     mode: Literal["ro", "rw"] = "ro"
 
-    @property
+    # Cached, so a symlink changed after the approval isn't followed to somewhere else
+    @cached_property
     def source(self) -> Path:
         return self.path.resolve()
 
@@ -327,7 +370,7 @@ class BindMount(BaseModel):
 
 
 class PersistentMount(BaseModel):
-    """A volume persisted per project and namespace."""
+    """A volume persisted per pod, the same one in every project."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -335,7 +378,11 @@ class PersistentMount(BaseModel):
     path: Annotated[PurePosixPath, AfterValidator(_check_container_path)]
     mode: Literal["persistent"]
     # Volume component, defaults to one derived from the path
-    name: Annotated[str | None, AfterValidator(_check_volume_name)] = None
+    name: Name | None = None
+
+    @property
+    def target(self) -> PurePosixPath:
+        return self.path
 
     def volume_component(self, project: Path) -> str:
         if self.name:
@@ -354,11 +401,33 @@ class PersistentMount(BaseModel):
         return ["-v", f"{volume}:{self.path}"]
 
 
+class SharedMount(BaseModel):
+    """A volume shared by all pods that mount the same name."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    # Path in the container, absolute, relative to the project or starting with ~
+    path: Annotated[PurePosixPath, AfterValidator(_check_container_path)]
+    mode: Literal["shared"]
+    name: Name
+
+    @property
+    def target(self) -> PurePosixPath:
+        return self.path
+
+    @property
+    def volume(self) -> str:
+        return f"devc-shared-{self.name}"
+
+    def podman_args(self, project: "Project") -> list[str]:
+        return ["-v", f"{self.volume}:{self.path}"]
+
+
 def _mount_kind(value: object) -> str:
     mode = (
         value.get("mode") if isinstance(value, dict) else getattr(value, "mode", None)
     )
-    return "persistent" if mode == "persistent" else "bind"
+    return mode if mode in ("persistent", "shared") else "bind"
 
 
 def _mount_shorthand(value: object) -> object:
@@ -366,9 +435,11 @@ def _mount_shorthand(value: object) -> object:
     return {"path": value} if isinstance(value, str) else value
 
 
-# Given as `{path: ..., mode: ro|rw|persistent}` or just its path (read-only)
+# Given as `{path: ..., mode: ro|rw|persistent|shared}` or just its path (read-only)
 Mount = Annotated[
-    Annotated[BindMount, Tag("bind")] | Annotated[PersistentMount, Tag("persistent")],
+    Annotated[BindMount, Tag("bind")]
+    | Annotated[PersistentMount, Tag("persistent")]
+    | Annotated[SharedMount, Tag("shared")],
     Discriminator(_mount_kind),
 ]
 
@@ -434,18 +505,83 @@ EnvName = Annotated[str, AfterValidator(_check_env_name)]
 EnvValue = Annotated[str, BeforeValidator(_env_value)]
 
 
+def _check_image(image: str) -> str:
+    # Podman doesn't accept the scheme of a copied registry URL
+    image = image.removeprefix("https://")
+    if not re.fullmatch(r"[a-zA-Z0-9]\S*", image):
+        raise ValueError(f"not an image name: {image!r}")
+    return image
+
+
+def _check_build_context(entry: Path, info: ValidationInfo) -> Path:
+    return logical_path(entry, info.context["project"])
+
+
+class Build(BaseModel):
+    """An image built from a Dockerfile on the host."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    # Absolute, relative to the project or starting with ~
+    context: Annotated[Path, AfterValidator(_check_build_context)]
+    # Relative to the context
+    dockerfile: Path = Path("Dockerfile")
+    # The stage to build, the last one by default
+    target: Name | None = None
+
+    # Cached like the source of a bind mount
+    @cached_property
+    def source(self) -> Path:
+        return self.context.resolve()
+
+    @cached_property
+    def file(self) -> Path:
+        return logical_path(self.dockerfile, self.context).resolve()
+
+    @cached_property
+    def content(self) -> str:
+        try:
+            return self.file.read_text()
+        except (OSError, UnicodeDecodeError) as e:
+            raise DevcError(f"Can't read the Dockerfile {self.file}: {e}") from e
+
+    @property
+    def image(self) -> str:
+        key = text_digest(f"{self.source}\n{self.file}\n{self.target or ''}")
+        return f"{BUILT_IMAGE}:{key}"
+
+
+def _splice_lists(value: list[object]) -> list[object]:
+    """Splice in aliased lists (`- *mounts`), YAML can't do that itself."""
+    return [
+        v for item in value for v in (item if isinstance(item, list) else [item])
+    ]  # fmt: skip
+
+
 class Config(BaseModel):
-    """The settings of a container, one layer of them per config section.
+    """The settings of a pod.
+
+    With a `template`, the settings of that pod are inherited: its mounts, ports, env
+    and steps are extended, anything else is replaced if set. A mount or port replaces
+    an inherited one with the same path or port in the container.
 
     Relative paths are relative to the project. Example:
 
+        template: ide-base                               # another pod to inherit from
+        image: ghcr.io/owner/image:1.0                   # either pull an image
+        build:                                           # or build it
+          context: ~/dev/dotfiles
+          dockerfile: Dockerfile                         # the default
+          target: ide                                    # defaults to the last stage
         krun: true                                       # run in a microVM
         mounts:
           - ../shared                                    # read-only, same path
           - {path: ../lib, destination: /work/lib, mode: rw}
-          - {path: ~/.config, mode: persistent}          # ~ = the container's home
+          # Same volume for this pod in all projects, ~ is the container's home
+          - {path: ~/.config, mode: persistent}
           - {path: node_modules, mode: persistent}       # inside the project
           - {path: /opt/cache, mode: persistent, name: optcache}
+          - {path: ~/.cache, mode: shared, name: cache}  # same volume for all pods
         ports:
           - 3000                                         # 127.0.0.1:3000 -> 3000
           - "8080:80"                                    # host:container
@@ -453,39 +589,48 @@ class Config(BaseModel):
           - {container: 9000, host: 9001, host_ip: "0.0.0.0"}
         env:                                             # in podman inspect, no secrets
           PIP_CACHE_DIR: /home/dev/.cache/pip            # literal, ~ isn't expanded
-        dockerfile: |                                    # appended to the base image's
-          USER root
-          RUN apt-get update && apt-get install -y postgresql-client
+        steps:                                           # Dockerfile instructions, run
+          - USER root                                    # on top of the image
+          - RUN apt-get update && apt-get install -y postgresql-client
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    template: Name | None = None
+    image: Annotated[str, AfterValidator(_check_image)] | None = None
+    build: Build | None = None
     # Run in a microVM with crun-krun, each session gets its own with the same mounts.
-    # Unset inherits it from the previous layer
+    # Unset inherits it from the template
     krun: bool | None = None
     mounts: list[Annotated[Mount, BeforeValidator(_mount_shorthand)]] = []
     ports: list[Port] = []
     env: dict[EnvName, EnvValue] = {}
-    # Dockerfile instructions to build the image with, on top of the base image.
-    # Given as a string or a list of them, joined by newlines
-    dockerfile: list[str] = []
+    # Given as a list or a single string, joined by newlines
+    steps: list[str] = []
 
-    @field_validator("mounts", "ports", "env", "dockerfile", mode="before")
+    @field_validator("mounts", "ports", "env", "steps", mode="before")
     @classmethod
-    def _null_as_empty(cls, value: object, info: ValidationInfo) -> object:
+    def _normalize(cls, value: object, info: ValidationInfo) -> object:
         # A bare `mounts:` or `env:` key parses as null
         if value is None:
             return {} if info.field_name == "env" else []
-        if isinstance(value, str) and info.field_name == "dockerfile":
+        if isinstance(value, str) and info.field_name == "steps":
             return [value]
-        # An aliased list (`- *mounts`) is spliced in, YAML can't do that itself
-        if isinstance(value, list):
-            return [
-                v
-                for item in value
-                for v in (item if isinstance(item, list) else [item])
-            ]
-        return value
+        return _splice_lists(value) if isinstance(value, list) else value
+
+    @model_validator(mode="after")
+    def _check_image_source(self) -> Self:
+        if self.image and self.build:
+            raise ValueError("image and build can't be combined")
+        return self
+
+    @property
+    def base_image(self) -> str:
+        """The image to run, without the steps on top."""
+        if self.build:
+            return self.build.image
+        assert self.image, "checked when loading the pod"
+        return self.image
 
     @property
     def bind_mounts(self) -> list[BindMount]:
@@ -495,29 +640,69 @@ class Config(BaseModel):
     def persistent_mounts(self) -> list[PersistentMount]:
         return [mount for mount in self.mounts if isinstance(mount, PersistentMount)]
 
-    def merge(self, other: Self) -> Self:
-        """Layer other on top: its settings win, its mounts, ports, env and dockerfile are added."""
+    @property
+    def shared_mounts(self) -> list[SharedMount]:
+        return [mount for mount in self.mounts if isinstance(mount, SharedMount)]
+
+    def extend(self, other: Self) -> Self:
+        """The settings of other, with this one as its template."""
+        # An image replaces an inherited build and vice versa
+        source = other if other.image or other.build else self
+        mounts = {str(m.target): m for m in [*self.mounts, *other.mounts]}
+        ports = {(p.container, p.protocol): p for p in [*self.ports, *other.ports]}
         return type(self).model_construct(
+            image=source.image,
+            build=source.build,
             krun=self.krun if other.krun is None else other.krun,
-            mounts=[*self.mounts, *other.mounts],
-            ports=[*self.ports, *other.ports],
+            mounts=list(mounts.values()),
+            ports=list(ports.values()),
             env={**self.env, **other.env},
-            dockerfile=[*self.dockerfile, *other.dockerfile],
+            steps=[*self.steps, *other.steps],
         )
 
-    def override(self, other: Self) -> Self:
-        """Layer other on top: its settings win, its mounts, ports, env and dockerfile replace if set."""
-        return type(self).model_construct(
-            krun=self.krun if other.krun is None else other.krun,
-            mounts=other.mounts if "mounts" in other.model_fields_set else self.mounts,
-            ports=other.ports if "ports" in other.model_fields_set else self.ports,
-            env=other.env if "env" in other.model_fields_set else self.env,
-            dockerfile=(
-                other.dockerfile
-                if "dockerfile" in other.model_fields_set
-                else self.dockerfile
-            ),
+    def manifest(self, project: "Project") -> str:
+        """Everything that defines the container, in a readable form to be approved.
+
+        Paths are resolved and the Dockerfile is included, so changes of symlinks and
+        of the Dockerfile are noticed too. Files it copies from the context are not.
+        """
+        data: dict[str, object] = {}
+        if self.build:
+            data["build"] = {
+                "context": str(self.build.source),
+                "file": str(self.build.file),
+                "target": self.build.target,
+                "content": self.build.content.splitlines(),
+            }
+        else:
+            data["image"] = self.image
+        data["krun"] = bool(self.krun)
+        data["mounts"] = [mount.podman_args(project)[1] for mount in self.mounts]
+        data["ports"] = [port.podman_args()[1] for port in self.ports]
+        data["env"] = self.env
+        data["steps"] = [line for step in self.steps for line in step.splitlines()]
+        # Non-printable characters are escaped, so they can't hide anything
+        return yaml.safe_dump(data, sort_keys=False, width=float("inf"))
+
+    def depends_on_project(self, project: Path) -> bool:
+        """Whether files in the project, writable by its containers, affect the settings."""
+        root = project.resolve()
+        if self.build and (
+            self.build.context.is_relative_to(project)
+            or self.build.source.is_relative_to(root)
+            or self.build.file.is_relative_to(root)
+        ):
+            return True
+        # Through a symlink in the project
+        return any(
+            mount.path.is_relative_to(project) and not mount.source.is_relative_to(root)
+            for mount in self.bind_mounts
         )
+
+    def check_mount_sources(self) -> None:
+        for mount in self.bind_mounts:
+            if not mount.source.exists():
+                raise DevcError(f"mount path does not exist: {mount.path}")
 
     def check_volumes(self, project: Path) -> None:
         """Ensure each persistent mount gets its own volume."""
@@ -532,57 +717,76 @@ class Config(BaseModel):
                 )
 
 
-# Used where no config sets them
-APP_DEFAULTS = Config(krun=False)
-
-
 def _null_as_empty(value: object) -> object:
-    # A bare `default:` or `<namespace>:` key parses as null
+    # A bare `pods:` or `<pod>:` key parses as null
     return {} if value is None else value
-
-
-NamespaceName = Annotated[str, AfterValidator(_check_volume_name)]
 
 
 class ConfigFile(BaseModel):
     """A config file, the global one or <project>/devc.yaml.
 
-    The settings for a namespace are its section layered on top of the default. Its
-    mounts, ports, env and dockerfile replace those of the default, which an anchor
-    can reuse:
+    The pods and aliases of the project are added to the global ones, replacing those
+    with the same name. Pods can use any other as a template, also a global one:
 
-        default:
-          mounts: &mounts
-            - {path: ~/.cache, mode: persistent}
-          env: &env
-            EDITOR: nvim
-          dockerfile: &dockerfile
-            RUN brew install jq
-        namespaces:
-          sandbox:
-            krun: true                                   # with the default mounts
-          agent:
+        pods:
+          ide-base:
+            image: ghcr.io/owner/ide:1.0
             mounts:
-              - *mounts
-              - {path: ~/.config, mode: persistent}
-            env:
-              <<: *env
-              RUST_LOG: debug
-            dockerfile:
-              - *dockerfile
+              - {path: ~/.cache, mode: shared, name: cache}
+          ide-project:
+            template: ide-base
+            steps:
               - RUN brew install ripgrep
+        aliases:                                         # names for `devc --pod`
+          default: ide-project                           # used without --pod
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    default: Annotated[Config, BeforeValidator(_null_as_empty)] = Config()
-    namespaces: Annotated[
-        dict[NamespaceName, Annotated[Config, BeforeValidator(_null_as_empty)]],
+    pods: Annotated[
+        dict[Name, Annotated[Config, BeforeValidator(_null_as_empty)]],
         BeforeValidator(_null_as_empty),
     ] = {}
+    aliases: Annotated[dict[Name, Name], BeforeValidator(_null_as_empty)] = {}
 
-    def for_namespace(self, namespace: str) -> Config:
-        return self.default.override(self.namespaces.get(namespace, Config()))
+    def merge(self, other: Self) -> Self:
+        """Add the pods and aliases of other, replacing those with the same name."""
+        return type(self).model_construct(
+            pods={**self.pods, **other.pods}, aliases={**self.aliases, **other.aliases}
+        )
+
+    def resolve(self, name: str) -> str:
+        """The name of the pod an alias stands for, or the name itself if it is none."""
+        if name in self.aliases and name in self.pods:
+            raise DevcError(f"{name!r} is both a pod and an alias, rename one of them")
+        return self.aliases.get(name, name)
+
+    def pod(self, name: str) -> Config:
+        """The settings of a pod, including those inherited from its templates."""
+        chain: list[str] = []
+        current: str | None = name
+        while current is not None:
+            if current in chain:
+                raise DevcError(
+                    f"pod {name!r} is its own template: {' -> '.join([*chain, current])}"
+                )
+            if current not in self.pods:
+                what = f"pod {current!r}"
+                if chain:
+                    what += f", the template of {chain[-1]!r},"
+                known = ", ".join(sorted({*self.pods, *self.aliases})) or "none"
+                raise DevcError(
+                    f"{what} is not configured, known pods and aliases: {known}"
+                )
+            chain.append(current)
+            current = self.pods[current].template
+
+        config = Config()
+        for layer in reversed(chain):
+            config = config.extend(self.pods[layer])
+        if not (config.image or config.build):
+            raise DevcError(f"pod {name!r} has neither an image nor a build")
+        return config
 
     @classmethod
     def load(cls, path: Path, project: Path) -> Self:
@@ -605,18 +809,55 @@ class ConfigFile(BaseModel):
 def _error_loc(loc: tuple[int | str, ...]) -> tuple[int | str, ...]:
     """Drop the tag of the mount kind, which isn't part of the config."""
     for i in range(len(loc) - 2):
-        if loc[i] == "mounts" and loc[i + 2] in {"bind", "persistent"}:
+        if loc[i] == "mounts" and loc[i + 2] in {"bind", "persistent", "shared"}:
             return loc[: i + 2] + loc[i + 3 :]
     return loc
 
 
+def pod_containers(pod: str, *, active: bool = True) -> list[str]:
+    """The pod's containers and microVMs in all projects, by default only those
+    starting or running."""
+    status = ["--filter", "status=created", "--filter", "status=running"]
+    return podman_output(
+        "ps", "-a", "--format", "{{.Names}}",
+        "--filter", f"label={POD_LABEL}={pod}",
+        *(status if active else []),
+    ).splitlines()  # fmt: skip
+
+
+def pod_volumes(pod: str) -> list[str]:
+    """All persistent volumes of the pod, including ones no longer configured."""
+    return podman_output(
+        "volume", "ls", "--format", "{{.Name}}", "--filter", f"label={POD_LABEL}={pod}"
+    ).splitlines()  # fmt: skip
+
+
+def pod_images(pod: str, project: Path | None = None) -> dict[str, str]:
+    """All extended images of the pod by ID, with their name, including untagged ones
+    of outdated builds. In all projects, unless one is given."""
+    images = json.loads(
+        podman_output("images", "--format", "json", "--filter", f"label={POD_LABEL}={pod}")
+        or "[]"
+    )
+    # Filtered here, podman may match either label rather than both
+    return {
+        image["Id"]: (image.get("Names") or ["<none>"])[0]
+        for image in images
+        if project is None
+        or (image.get("Labels") or {}).get(PROJECT_LABEL) == str(project)
+    }
+
+
 @dataclass(frozen=True)
 class Project:
+    """A pod of a project. Its containers are the project's, its volumes are the pod's."""
+
     path: Path
-    namespace: str = DEFAULT_NAMESPACE
+    # The name of the pod itself, never an alias
+    pod: str
 
     def __str__(self) -> str:
-        return f"{self.path} ({self.namespace})"
+        return f"{self.path} ({self.pod})"
 
     @cached_property
     def hash(self) -> str:
@@ -624,7 +865,7 @@ class Project:
 
     @property
     def container(self) -> str:
-        return f"devc-{self.hash}-{self.namespace}"
+        return f"devc-{self.hash}-{self.pod}"
 
     @property
     def readable_name(self) -> str:
@@ -636,78 +877,33 @@ class Project:
         # Readable in `podman image ls`, but still unique per project path thanks to
         # the hash. A tag can't start with "." or "-"
         name = self.readable_name.lstrip(".-")
-        return f"{EXTENDED_IMAGE}:{name + '-' if name else ''}{self.hash[:8]}-{self.namespace}"
+        return f"{EXTENDED_IMAGE}:{name + '-' if name else ''}{self.hash[:8]}-{self.pod}"
 
     def new_microvm(self) -> str:
         """A unique name for another microVM.
 
         Starting with "vm" rather than the hash, so it can't clash with the container
-        of another namespace.
+        of another pod.
         """
-        return f"devc-vm-{self.hash}-{self.namespace}-{secrets.token_hex(4)}"
-
-    def microvms(self, *, active: bool = True) -> list[str]:
-        """The project's microVMs, by default only those starting or running."""
-        status = ["--filter", "status=created", "--filter", "status=running"]
-        return podman_output(
-            "ps", "-a", "--format", "{{.Names}}",
-            "--filter", f"label={PROJECT_LABEL}={self.path}",
-            "--filter", f"label={NAMESPACE_LABEL}={self.namespace}",
-            "--filter", f"label={MICROVM_LABEL}",
-            *(status if active else []),
-        ).splitlines()  # fmt: skip
-
-    def in_use(self) -> bool:
-        return is_running(self.container) or bool(self.microvms())
+        return f"devc-vm-{self.hash}-{self.pod}-{secrets.token_hex(4)}"
 
     def volume(self, component: str) -> str:
-        # Readable, but still unique per project path thanks to the hash
-        return f"devc-{self.readable_name}-{self.hash[:8]}-{self.namespace}-{component}"
+        # With "pod", so a pod named "shared" can't clash with the shared volumes
+        return f"devc-pod-{self.pod}-{component}"
 
     def volumes(self, config: Config) -> list[str]:
-        """The volumes to mount, as configured."""
+        """The pod's volumes to mount, as configured."""
         return [
             self.volume(mount.volume_component(self.path))
             for mount in config.persistent_mounts
         ]
 
-    def existing_volumes(self) -> list[str]:
-        """All volumes of the project, including ones no longer configured."""
-        return podman_output(
-            "volume", "ls", "--format", "{{.Name}}",
-            "--filter", f"label={PROJECT_LABEL}={self.path}",
-            "--filter", f"label={NAMESPACE_LABEL}={self.namespace}",
-        ).splitlines()  # fmt: skip
-
-    def existing_images(self) -> dict[str, str]:
-        """All extended images of the project by ID, with their name, including
-        untagged ones of outdated builds."""
-        images = json.loads(
-            podman_output(
-                "images", "--format", "json",
-                "--filter", f"label={PROJECT_LABEL}={self.path}",
-            )  # fmt: skip
-            or "[]"
-        )
-        # Filtered here, podman may match either label rather than both
-        return {
-            image["Id"]: (image.get("Names") or ["<none>"])[0]
-            for image in images
-            if (image.get("Labels") or {}).get(NAMESPACE_LABEL) == self.namespace
-        }
-
     @property
     def label_args(self) -> list[str]:
         return [
             "--label", f"{PROJECT_LABEL}={self.path}",
-            "--label", f"{NAMESPACE_LABEL}={self.namespace}",
+            "--label", f"{POD_LABEL}={self.pod}",
         ]  # fmt: skip
-
-    @property
-    def session_name(self) -> str:
-        if self.namespace == DEFAULT_NAMESPACE:
-            return self.path.name
-        return f"{self.path.name}:{self.namespace}"
 
     @property
     def config_file(self) -> Path:
@@ -717,14 +913,11 @@ class Project:
     def git_dir(self) -> Path:
         return self.path / GIT_DIR
 
-    def load_config(self) -> Config:
-        """The settings of the namespace, the project's config layered on the global one."""
-        config = APP_DEFAULTS
-        for path in (GLOBAL_CONFIG_FILE, self.config_file):
-            config_file = ConfigFile.load(path, self.path)
-            config = config.merge(config_file.for_namespace(self.namespace))
-        config.check_volumes(self.path)
-        return config
+    @property
+    def trust_file(self) -> Path:
+        """Where the approved config of the pod is stored."""
+        digest = hashlib.sha256(str(self.path).encode()).hexdigest()
+        return TRUST_DIR / f"{digest}-{self.pod}.yaml"
 
     def check_workdir(self, workdir: Path, config: Config) -> None:
         """Ensure the container can open in workdir, i.e. it's mounted there."""
@@ -736,27 +929,97 @@ class Project:
             )
 
 
+def load_config_files(path: Path) -> tuple[ConfigFile, ConfigFile]:
+    """The global config, without and with the one of the project on top."""
+    global_file = ConfigFile.load(GLOBAL_CONFIG_FILE, path)
+    return global_file, global_file.merge(ConfigFile.load(path / CONFIG_FILE, path))
+
+
+@dataclass(frozen=True)
+class LoadedPod:
+    project: Project
+    config: Config
+    # Whether anything in the project, which isn't trusted by itself, affects the config
+    needs_approval: bool
+
+
+def load_pod(path: Path, name: str) -> LoadedPod:
+    """Load the settings of a pod, given by its name or an alias."""
+    global_file, merged = load_config_files(path)
+    project = Project(path, merged.resolve(name))
+    config = merged.pod(project.pod)
+    config.check_volumes(path)
+
+    try:
+        is_global = (
+            global_file.resolve(name) == project.pod
+            and global_file.pod(project.pod).manifest(project)
+            == config.manifest(project)
+        )  # fmt: skip
+    except DevcError:
+        # Only configured with the project's config
+        is_global = False
+    return LoadedPod(
+        project, config, not is_global or config.depends_on_project(path)
+    )  # fmt: skip
+
+
+# --- trust -------------------------------------------------------------------
+
+
+def ensure_trusted(pod: LoadedPod) -> None:
+    """Ask to approve the config of the pod, unless it was approved exactly like this.
+
+    A project may come from someone else or be changed from within a container, but its
+    config can mount any host path and run commands during the build. Pods defined by
+    the global config alone need no approval.
+    """
+    if not pod.needs_approval:
+        return
+    trust_file = pod.project.trust_file
+    manifest = pod.config.manifest(pod.project)
+    approved = trust_file.read_text() if trust_file.is_file() else ""
+    if manifest == approved:
+        return
+
+    state = "has changed since its last approval" if approved else "is not approved yet"
+    info(f"The config of {pod.project} {state}:")
+    diff = difflib.unified_diff(
+        approved.splitlines(), manifest.splitlines(), lineterm=""
+    )
+    for line in list(diff)[2:]:  # Without the file names
+        info(f"  {line}")
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise DevcError("Not trusted, run devc in a terminal to approve it")
+    if not typer.confirm("Trust this config?", err=True):
+        raise DevcError("Not trusted")
+    trust_file.parent.mkdir(parents=True, exist_ok=True)
+    trust_file.write_text(manifest)
+
+
 # --- container lifecycle -----------------------------------------------------
 
 
 def prepare_container(project: Project, config: Config) -> tuple[str, str]:
-    """Create the config file, the git dir and the volumes, returning the image's user."""
-    # Both are mounted read-only, so they must exist for the mount to succeed.
-    # Otherwise the container could create a config with mounts of its choice
-    if not (project.config_file.exists() or project.config_file.is_symlink()):
-        project.config_file.touch()
+    """Create the git dir and the volumes, returning the image's user."""
+    # Mounted read-only, so it must exist for the mount to succeed
     if not (project.git_dir.exists() or project.git_dir.is_symlink()):
         project.git_dir.mkdir()
-    uid, gid = image_user()
+    uid, gid = image_user(config.base_image)
 
     # Created up front rather than by `podman run`, to carry the labels
     for volume in project.volumes(config):
-        if podman("volume", "exists", volume, check=False).returncode != 0:
-            podman(
-                "volume", "create", *project.label_args, volume,
-                stdout=subprocess.DEVNULL,
-            )  # fmt: skip
+        ensure_volume(volume, ["--label", f"{POD_LABEL}={project.pod}"])
+    for mount in config.shared_mounts:
+        ensure_volume(mount.volume, ["--label", f"{SHARED_LABEL}={mount.name}"])
     return uid, gid
+
+
+def ensure_volume(volume: str, label_args: list[str]) -> None:
+    # Another pod may create a shared volume at the same time
+    podman(
+        "volume", "create", "--ignore", *label_args, volume, stdout=subprocess.DEVNULL
+    )  # fmt: skip
 
 
 def start_container(project: Project, config: Config) -> None:
@@ -818,21 +1081,30 @@ def krun_command(
 def drop_privileges(uid: str, gid: str) -> list[str]:
     """The command prefix that runs a command as the image's user, without capabilities.
 
-    krun's init runs the command as root in the microVM, ignoring the image's user.
-    The podman options restricting privileges apply to the microVM process on the
-    host, not inside it, so they are applied to the command here.
+    Depending on its version, krun's init runs the command as root in the microVM,
+    ignoring the image's user. The podman options restricting privileges apply to the
+    microVM process on the host, not inside it, so they are applied to the command here.
+
+    Newer versions already run it as the image's user, without capabilities. That user
+    can't switch users or clear the bounding set, but no-new-privs is enough to keep
+    setuid programs from gaining any.
     """
-    return [
-        "setpriv",
-        f"--reuid={uid}",
-        f"--regid={gid}",
-        "--init-groups",
-        "--inh-caps=-all",
-        "--ambient-caps=-all",
-        "--bounding-set=-all",
-        "--no-new-privs",
-        "--",
-    ]
+    switch_user = shlex.join(
+        [
+            f"--reuid={uid}",
+            f"--regid={gid}",
+            "--init-groups",
+            "--inh-caps=-all",
+            "--ambient-caps=-all",
+            "--bounding-set=-all",
+        ]
+    )
+    script = (
+        f'if [ "$(id -u)" = 0 ]; then exec setpriv {switch_user} --no-new-privs -- "$@"; '
+        'else exec setpriv --no-new-privs -- "$@"; fi'
+    )
+    # The last one is $0, the command follows as "$@"
+    return ["sh", "-c", script, "sh"]
 
 
 def container_args(
@@ -847,7 +1119,6 @@ def container_args(
         "--security-opt=no-new-privileges",
         *git_safe_directory_args([project.path, *(m.target for m in config.bind_mounts)]),
         "-v", f"{project.path}:{project.path}:z",
-        "-v", f"{project.config_file}:{project.config_file}:ro,z",
         "-v", f"{project.git_dir}:{project.git_dir}:ro,z",
     ]  # fmt: skip
     for mount in config.mounts:
@@ -875,30 +1146,42 @@ def git_safe_directory_args(paths: list[Path]) -> list[str]:
     return args
 
 
-def remove_container(project: Project) -> None:
-    """Remove the project's containers and persisted volumes."""
-    podman_quiet("rm", "-f", project.container, *project.microvms(active=False))
-    for volume in project.existing_volumes():
-        podman_quiet("volume", "rm", "-f", volume)
+def remove_containers_and_volumes(pod: str) -> None:
+    """Remove the pod's containers in all projects and its persistent volumes."""
+    if containers := pod_containers(pod, active=False):
+        podman_quiet("rm", "-f", *containers)
+    if volumes := pod_volumes(pod):
+        podman("volume", "rm", *volumes, stdout=subprocess.DEVNULL)
+
+
+def state_dir() -> Path:
+    path = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "devc"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+@contextmanager
+def pod_lock(pod: str) -> Iterator[None]:
+    """Held while starting, stopping or removing containers and volumes of the pod.
+
+    Across all projects, since they use the same volumes.
+    """
+    with (state_dir() / f"pod-{pod}.lock").open("w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 class SessionCounter:
-    """Counts the devc sessions attached to a container, so the last one to exit stops it."""
+    """Counts the devc sessions attached to a container, so the last one to exit stops it.
+
+    To be changed with the lock of the pod held.
+    """
 
     def __init__(self, container: str) -> None:
-        state_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "devc"
-        state_dir.mkdir(parents=True, exist_ok=True)
-        self._lock_file = state_dir / f"{container}.lock"
-        self._count_file = state_dir / f"{container}.count"
-
-    @contextmanager
-    def locked(self) -> Iterator[None]:
-        with self._lock_file.open("w") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
+        self._count_file = state_dir() / f"{container}.count"
 
     def get(self, default: int) -> int:
         try:
@@ -917,14 +1200,17 @@ def _exit_on_signal(signum: int, _frame: FrameType | None) -> None:
     sys.exit(128 + signum)
 
 
-def reset_project(project: Project, sessions: SessionCounter) -> None:
-    """Remove the project's container and volumes, to be called with the lock held."""
+def reset_pod(project: Project) -> None:
+    """Remove the pod's containers and volumes, to be called with the lock held."""
     # They would lose their volumes while still using them
-    if project.microvms():
-        raise DevcError(f"{project} has running microVMs, exit them first")
-    info("Resetting persisted volumes for this project...")
-    remove_container(project)
-    sessions.clear()
+    if any(name != project.container for name in pod_containers(project.pod)):
+        raise DevcError(
+            f"pod {project.pod!r} is running in another project or a microVM,"
+            " exit its sessions first"
+        )
+    info(f"Resetting persistent volumes of pod {project.pod!r}...")
+    remove_containers_and_volumes(project.pod)
+    SessionCounter(project.container).clear()
 
 
 @contextmanager
@@ -934,9 +1220,9 @@ def session(project: Project, config: Config, reset: bool) -> Iterator[None]:
     for sig in EXIT_SIGNALS:
         signal.signal(sig, _exit_on_signal)
 
-    with sessions.locked():
+    with pod_lock(project.pod):
         if reset:
-            reset_project(project, sessions)
+            reset_pod(project)
         if not is_running(project.container):
             start_container(project, config)
             sessions.set(0)
@@ -950,7 +1236,7 @@ def session(project: Project, config: Config, reset: bool) -> Iterator[None]:
     finally:
         for sig in EXIT_SIGNALS:
             signal.signal(sig, signal.SIG_IGN)
-        with sessions.locked():
+        with pod_lock(project.pod):
             remaining = sessions.get(1) - 1
             if remaining <= 0:
                 info("Stopping container...")
@@ -973,15 +1259,14 @@ def microvm_session(
     podman exec doesn't work with krun, so a microVM can't be shared between sessions
     like a container. Instead, each session gets its own, with the same mounts.
     """
-    sessions = SessionCounter(project.container)
     for sig in EXIT_SIGNALS:
         signal.signal(sig, _exit_on_signal)
     name = project.new_microvm()
 
     # Locked, so --reset, --rm or --prune can't remove the volumes meanwhile
-    with sessions.locked():
+    with pod_lock(project.pod):
         if reset:
-            reset_project(project, sessions)
+            reset_pod(project)
         # Defer exit signals until the try below, so the microVM is always removed
         signal.pthread_sigmask(signal.SIG_BLOCK, EXIT_SIGNALS)
         create_microvm(project, config, name, workdir, command)
@@ -1005,7 +1290,7 @@ def attach(project: Project, workdir: Path, args: list[str]) -> int:
     env = {
         **os.environ,
         PROJECT_ENV: str(project.path),
-        NAMESPACE_ENV: project.namespace,
+        POD_ENV: project.pod,
         WORKDIR_ENV: str(workdir),
     }
     return podman(*args, check=False, env=env).returncode
@@ -1026,116 +1311,129 @@ def session_args(project: Project, workdir: Path) -> list[str]:
     return [
         "--workdir", str(workdir),
         "--env", f"TERM={os.environ.get('TERM') or 'xterm'}",
-        "--env", f"DEVC_SESSION_NAME={project.session_name}",
+        "--env", f"DEVC_SESSION_NAME={project.pod}",
         "-it" if sys.stdin.isatty() and sys.stdout.isatty() else "-i",
     ]  # fmt: skip
 
 
-# --- project management ------------------------------------------------------
+# --- pod management ----------------------------------------------------------
 
 
-def all_projects() -> list[Project]:
-    """All projects and namespaces that have volumes or extended images."""
-    resources = [
-        *json.loads(
-            podman_output(
-                "volume", "ls", "--filter", f"label={PROJECT_LABEL}", "--format", "json"
-            )
-            or "[]"
-        ),
-        *json.loads(
-            podman_output(
-                "images", "--filter", f"label={PROJECT_LABEL}", "--format", "json"
-            )
-            or "[]"
-        ),
-    ]
-    return sorted(
-        {
-            Project(Path(r["Labels"][PROJECT_LABEL]), r["Labels"][NAMESPACE_LABEL])
-            for r in resources
-        },
-        key=lambda p: (str(p.path), p.namespace),
+def labeled(*list_command: str) -> list[dict[str, Any]]:
+    """The containers, volumes or images that belong to any pod."""
+    output = podman_output(
+        *list_command, "--filter", f"label={POD_LABEL}", "--format", "json"
     )
+    return json.loads(output or "[]")
 
 
-def list_projects() -> None:
-    projects = all_projects()
-    if not projects:
-        info("No devc projects found")
+def all_pods() -> list[str]:
+    """All pods that have containers, volumes or extended images."""
+    # A pod may have only a container, with only shared mounts and no steps
+    resources = [*labeled("ps", "-a"), *labeled("volume", "ls"), *labeled("images")]
+    return sorted({resource["Labels"][POD_LABEL] for resource in resources})
+
+
+def shared_volumes() -> list[str]:
+    return podman_output(
+        "volume", "ls", "--format", "{{.Name}}", "--filter", f"label={SHARED_LABEL}"
+    ).splitlines()  # fmt: skip
+
+
+def list_pods() -> None:
+    """List all pods, with a line for each project they are running in."""
+    pods = all_pods()
+    if not pods:
+        info("No devc pods found")
         return
 
-    rows = [("PROJECT", "NAMESPACE", "STATUS")]
-    for project in projects:
-        running = []
-        if is_running(project.container):
-            count = SessionCounter(project.container).get(0)
-            running.append(f"{count} session{'s' * (count != 1)}")
-        if microvms := len(project.microvms()):
-            running.append(f"{microvms} microVM{'s' * (microvms != 1)}")
-        status = f"running ({', '.join(running)})" if running else "stopped"
-        if not project.path.is_dir():
-            status += ", directory missing"
-        rows.append((str(project.path), project.namespace, status))
+    # Sessions and microVMs by pod and project
+    sessions: dict[tuple[str, str], int] = {}
+    microvms: dict[tuple[str, str], int] = {}
+    for container in labeled("ps"):
+        labels = container["Labels"]
+        key = (labels[POD_LABEL], labels[PROJECT_LABEL])
+        if MICROVM_LABEL in labels:
+            microvms[key] = microvms.get(key, 0) + 1
+        else:
+            sessions[key] = SessionCounter(container["Names"][0]).get(0)
+
+    rows = [("POD", "STATUS", "PROJECT")]
+    for pod in pods:
+        running = sorted(key for key in {*sessions, *microvms} if key[0] == pod)
+        if not running:
+            rows.append((pod, "stopped", ""))
+        for key in running:
+            parts = []
+            if key in sessions:
+                parts.append(f"{sessions[key]} session{'s' * (sessions[key] != 1)}")
+            if key in microvms:
+                parts.append(f"{microvms[key]} microVM{'s' * (microvms[key] != 1)}")
+            rows.append((pod, f"running ({', '.join(parts)})", key[1]))
     widths = [max(len(row[i]) for row in rows) for i in range(2)]
-    for path, namespace, status in rows:
-        print(f"{path:<{widths[0]}}  {namespace:<{widths[1]}}  {status}")
+    for pod, status, path in rows:
+        print(f"{pod:<{widths[0]}}  {status:<{widths[1]}}  {path}".rstrip())
 
 
-def remove_project(project: Project) -> None:
-    sessions = SessionCounter(project.container)
-    with sessions.locked():
-        if project.in_use():
-            raise DevcError(f"{project} is running, exit its sessions first")
-        images = project.existing_images()
-        if not project.existing_volumes() and not images:
-            raise DevcError(f"No devc project {project}")
-        info(f"Removing {project}...")
-        remove_container(project)
-        sessions.clear()
+def ensure_not_running(pod: str) -> None:
+    """To be called with the lock held, before removing anything the pod may use."""
+    if pod_containers(pod):
+        raise DevcError(f"pod {pod!r} is running, exit its sessions first (see --list)")
+
+
+def remove_pod(pod: str) -> None:
+    """Delete the pod's containers and images in all projects, and its volumes."""
+    with pod_lock(pod):
+        ensure_not_running(pod)
+        images = pod_images(pod)
+        if not (images or pod_volumes(pod) or pod_containers(pod, active=False)):
+            raise DevcError(f"Nothing to remove for pod {pod!r}")
+        info(f"Removing pod {pod!r}...")
+        remove_containers_and_volumes(pod)
         if images:
             podman_quiet("rmi", "-f", *images)
 
 
-def remove_all_projects() -> None:
-    """Delete the containers, volumes and images of all projects and namespaces."""
-    projects = all_projects()
-    if not projects:
-        info("No devc projects found")
+def remove_all_pods() -> None:
+    """Delete the containers, volumes and images of all pods and the shared volumes."""
+    pods = all_pods()
+    shared = shared_volumes()
+    if not pods and not shared:
+        info("No devc pods found")
         return
     # Checked up front, so nothing is removed if any of them is still in use
-    running = [project for project in projects if project.in_use()]
-    if running:
-        raise DevcError(
-            "Exit the sessions of these projects first:\n"
-            + "\n".join(f"  {project}" for project in running)
-        )
+    if running := [pod for pod in pods if pod_containers(pod)]:
+        raise DevcError(f"Exit the sessions of these pods first: {', '.join(running)}")
     info("This deletes the volumes and images of:")
-    for project in projects:
-        info(f"  {project}")
+    for pod in pods:
+        info(f"  {pod}")
+    for volume in shared:
+        info(f"  {volume} (shared)")
     if not typer.confirm("Continue?", err=True):
         raise DevcError("Aborted")
-    for project in projects:
-        remove_project(project)
+    for pod in pods:
+        remove_pod(pod)
+    if shared:
+        podman("volume", "rm", *shared, stdout=subprocess.DEVNULL)
 
 
-def prune_project(project: Project) -> None:
-    """Delete the project's volumes and images that are no longer used by its config."""
-    config = project.load_config()
-    sessions = SessionCounter(project.container)
-    with sessions.locked():
+def prune_pod(pod: LoadedPod) -> None:
+    """Delete the pod's volumes, and its images of the project, that its config no longer uses."""
+    ensure_trusted(pod)
+    project, config = pod.project, pod.config
+    with pod_lock(project.pod):
         # The containers may still use volumes and images from the config they were
         # started with
-        if project.in_use():
-            raise DevcError(f"{project} is running, exit its sessions first")
+        ensure_not_running(project.pod)
         configured = set(project.volumes(config))
-        orphaned = [v for v in project.existing_volumes() if v not in configured]
-        # Untagged ones are outdated builds, the tagged one is unused without
-        # instructions, or rebuilt on the next run if outdated
-        image = extended_image(project, config)
-        in_use = podman_output("image", "inspect", "--format", "{{.Id}}", image)
+        orphaned = [v for v in pod_volumes(project.pod) if v not in configured]
+        # Untagged ones are outdated builds, the tagged one is unused without steps, or
+        # rebuilt on the next run if outdated
+        in_use = image_id(extended_image(project, config))
         orphaned_images = {
-            id_: name for id_, name in project.existing_images().items() if id_ != in_use
+            id_: name
+            for id_, name in pod_images(project.pod, project.path).items()
+            if id_ != in_use
         }
         if not orphaned and not orphaned_images:
             info(f"No unused volumes or images for {project}")
@@ -1155,8 +1453,8 @@ def prune_project(project: Project) -> None:
 app = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
 
 
-def _check_namespace(value: str) -> str:
-    if not NAMESPACE_PATTERN.fullmatch(value):
+def _check_pod(value: str) -> str:
+    if not NAME_PATTERN.fullmatch(value):
         raise typer.BadParameter(
             "must start with a letter or digit, followed by letters, digits, '_', '.' or '-'"
         )
@@ -1169,15 +1467,18 @@ def dry_run(
     """Print the podman commands that start the container and run the command."""
     ensure_podman_machine()
     # The user is only known from the image, which isn't built in a dry run
-    if podman("image", "exists", IMAGE, check=False).returncode == 0:
-        uid, gid = image_user()
+    base = config.base_image
+    if image_id(base):
+        uid, gid = image_user(base)
     else:
-        info(f"Image {IMAGE} not built yet, the user is a placeholder")
+        info(f"Image {base} not pulled or built yet, the user is a placeholder")
         uid, gid = "<uid>", "<gid>"
-    image = extended_image(project, config)
-    if image != IMAGE and podman("image", "exists", image, check=False).returncode:
-        info(f"Image {image} not built yet, extending {IMAGE} by:")
-        info("\n".join(config.dockerfile))
+    if config.steps and not image_id(project.extended_image):
+        info(f"Image {project.extended_image} not built yet, extending {base} by:")
+        info("\n".join(config.steps))
+    if not command:
+        image = extended_image(project, config)
+        command = image_command(image) if image_id(image) else ["<command of the image>"]
     if config.krun:
         name = project.new_microvm()
         print(
@@ -1213,29 +1514,34 @@ def format_command(args: list[str]) -> str:
 
 
 def run(
-    project: Project,
+    path: Path,
+    pod_name: str,
     workdir: Path,
     command: list[str],
     reset: bool,
     build: bool,
     dry: bool,
 ) -> int:
-    if not project.path.is_dir():
-        raise DevcError(f"Project directory {project.path} does not exist")
-    if contains_home(project.path):
-        raise DevcError(
-            f"Refusing to run in {project.path}: it contains your home directory"
-        )
-    config = project.load_config()
+    if not path.is_dir():
+        raise DevcError(f"Project directory {path} does not exist")
+    if contains_home(path):
+        raise DevcError(f"Refusing to run in {path}: it contains your home directory")
+    pod = load_pod(path, pod_name)
+    project, config = pod.project, pod.config
+    config.check_mount_sources()
     project.check_workdir(workdir, config)
 
     if dry:
         dry_run(project, workdir, command, config)
         return 0
 
+    ensure_trusted(pod)
     ensure_podman_machine()
-    ensure_image(build)
+    old_base_id = image_id(config.base_image)
+    ensure_base_image(config, build)
     ensure_extended_image(project, config, build)
+    remove_outdated_image(config.base_image, old_base_id)
+    command = command or image_command(extended_image(project, config))
 
     if config.krun:
         with microvm_session(project, config, reset, workdir, command) as name:
@@ -1251,7 +1557,10 @@ def run(
 def main(
     command: Annotated[
         list[str] | None,
-        typer.Argument(help="Command to run inside the container.", show_default="zsh"),
+        typer.Argument(
+            help="Command to run inside the container.",
+            show_default="the image's CMD",
+        ),
     ] = None,
     project_dir: Annotated[
         Path | None,
@@ -1263,37 +1572,44 @@ def main(
             show_default="current directory",
         ),
     ] = None,
-    namespace: Annotated[
+    pod: Annotated[
         str,
         typer.Option(
-            "--namespace",
+            "--pod",
             "-n",
-            help="Independent container and volumes for the same project.",
-            callback=_check_namespace,
+            help="Name or alias of the configured pod to use. Each has its own"
+            " persistent volumes, which are the same in every project.",
+            callback=_check_pod,
         ),
-    ] = DEFAULT_NAMESPACE,
+    ] = DEFAULT_POD,
     reset: Annotated[
         bool,
-        typer.Option("--reset", help="Delete the project's persisted volumes first."),
+        typer.Option(
+            "--reset",
+            help="Delete the pod's persistent volumes first, but not shared ones."
+            " This affects all projects using the pod.",
+        ),
     ] = False,
     build: Annotated[
-        bool, typer.Option("--build", help="Rebuild the image, even if it exists.")
+        bool,
+        typer.Option("--build", help="Rebuild or pull the image, even if it exists."),
     ] = False,
     list_: Annotated[
-        bool, typer.Option("--list", help="List all projects and their namespaces.")
+        bool, typer.Option("--list", help="List all pods and where they run.")
     ] = False,
     remove: Annotated[
         bool,
         typer.Option(
             "--rm",
-            help="Delete the project's container, volumes and image in the namespace.",
+            help="Delete the pod's volumes, and its containers and images in all"
+            " projects.",
         ),
     ] = False,
     prune: Annotated[
         bool,
         typer.Option(
             "--prune",
-            help="Delete the project's volumes and images in the namespace that its"
+            help="Delete the pod's volumes, and its images of the project, that its"
             " config no longer uses, e.g. of removed persistent mounts.",
         ),
     ] = False,
@@ -1301,8 +1617,8 @@ def main(
         bool,
         typer.Option(
             "--rm-all",
-            help="Delete the containers, volumes and images of all projects and"
-            " namespaces.",
+            help="Delete the containers, volumes and images of all pods, and the"
+            " shared volumes.",
         ),
     ] = False,
     dry: Annotated[
@@ -1314,7 +1630,7 @@ def main(
         ),
     ] = False,
 ) -> None:
-    """Run a command (default: zsh) inside a per-project dev container."""
+    """Run a command (default: the image's) inside a per-project dev container."""
     returncode = 0
     try:
         if list_ and (
@@ -1324,38 +1640,47 @@ def main(
             raise DevcError("--list can't be combined with other options or a command")
         if remove_all and (
             remove or prune or dry or command or project_dir or reset or build
-            or namespace != DEFAULT_NAMESPACE
+            or pod != DEFAULT_POD
         ):  # fmt: skip
             raise DevcError(
                 "--rm-all can't be combined with other options or a command"
             )
         if remove and (prune or dry or command or reset or build):
-            raise DevcError("--rm can only be combined with --project and --namespace")
+            raise DevcError("--rm can only be combined with --project and --pod")
         if prune and (dry or command or reset or build):
-            raise DevcError(
-                "--prune can only be combined with --project and --namespace"
-            )
+            raise DevcError("--prune can only be combined with --project and --pod")
         if dry and (reset or build):
             raise DevcError("--dry-run can't be combined with --reset or --build")
 
         workdir = logical_cwd()
         project_path = logical_path(project_dir, workdir) if project_dir else workdir
-        project = Project(project_path, namespace)
 
         if list_:
             ensure_podman_machine()
-            list_projects()
+            list_pods()
         elif remove_all:
             ensure_podman_machine()
-            remove_all_projects()
+            remove_all_pods()
         elif remove:
             ensure_podman_machine()
-            remove_project(project)
+            # Not necessarily configured (anymore)
+            global_file, config_file = load_config_files(project_path)
+            name = config_file.resolve(pod)
+            # Aliases of the project aren't trusted, they could point to any pod
+            if name != global_file.resolve(pod) and not typer.confirm(
+                f"{pod!r} is an alias for {name!r} in this project."
+                f" Remove pod {name!r} in all projects?",
+                err=True,
+            ):
+                raise DevcError("Aborted")
+            remove_pod(name)
         elif prune:
             ensure_podman_machine()
-            prune_project(project)
+            prune_pod(load_pod(project_path, pod))
         else:
-            returncode = run(project, workdir, command or ["zsh"], reset, build, dry)
+            returncode = run(
+                project_path, pod, workdir, command or [], reset, build, dry
+            )
     except DevcError as e:
         info(str(e))
         raise typer.Exit(1) from e

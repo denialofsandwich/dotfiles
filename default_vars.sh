@@ -1,8 +1,10 @@
 export MODULE_GROUPS__DEFAULT="core bash nerd-font oh-my-posh zsh screen tmux vim python neovim lazygit misc devc yazi btop kitty"
+export MODULE_GROUPS__DEVC_BASE="core bash python"
 export MODULE_GROUPS__DEVC_IDE="core bash oh-my-posh zsh screen tmux vim python neovim lazygit misc yazi btop"
 
 # If yes, it explicitly sets the kitty and tmux shell to zsh
 export FORCE_ZSH=${FORCE_ZSH:-yes}
+export DOTFILES_DIR="$PWD"
 
 export RED='\033[0;31m'
 export GREEN='\033[0;32m'

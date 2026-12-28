@@ -1,4 +1,5 @@
 .git
+.github
 custom.lua
 lazy-lock.json
 
