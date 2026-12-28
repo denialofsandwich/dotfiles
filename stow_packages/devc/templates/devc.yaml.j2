@@ -1,19 +1,18 @@
-# Global pods and aliases, projects can add to and override them in <project>/devc.yaml
 pods:
   ide-base:
-    # Prebuilt alternative: `image: ghcr.io/denialofsandwich/dotfiles/ide:latest`
-    build:
-      context: "{{ DOTFILES_DIR }}"
-      target: ide
+    image: ghcr.io/denialofsandwich/dotfiles/ide:latest
+    # build:
+    #   context: "{{ DOTFILES_DIR }}"
+    #   target: ide
     mounts:
       - { path: ~/.cache, mode: shared, name: ide-cache }
       - { path: ~/.local/share/nvim, mode: shared, name: ide-nvim }
       - { path: ~/.local/state, mode: shared, name: ide-state }
   claude-base:
-    # Prebuilt alternative: `image: ghcr.io/denialofsandwich/dotfiles/claude:latest`
-    build:
-      context: "{{ DOTFILES_DIR }}"
-      target: claude
+    image: ghcr.io/denialofsandwich/dotfiles/claude:latest
+    # build:
+    #   context: "{{ DOTFILES_DIR }}"
+    #   target: claude
     {%- if OS == "fedora" %}
     krun: true
     {%- endif %}
