@@ -1,6 +1,24 @@
 # Sourced by kitty's bash shell integration on the remote host in place of
 # /etc/profile (via KITTY_BASH_SYS_PROFILE, see ssh.conf).
-#
+
+# If the zsh dotfiles package is stowed on the remote host, switch to zsh, even
+# though the login shell is bash. Kitty's zsh integration sits next to the bash
+# one that is sourcing this file, ksi_val is its saved KITTY_SHELL_INTEGRATION.
+# If anything is missing, continue with bash.
+if [[ -r "$HOME/.zshrc" && "$(readlink "$HOME/.zshrc")" == */stow_packages/zsh/.zshrc ]]; then
+  _zsh_integration="${BASH_SOURCE[1]%/bash/kitty.bash}/zsh"
+  # Homebrew is usually not in PATH yet
+  for _zsh in /home/linuxbrew/.linuxbrew/bin/zsh /opt/homebrew/bin/zsh "$(type -P zsh)"; do
+    if [[ -x "$_zsh" && -r "$_zsh_integration/.zshenv" ]]; then
+      unset KITTY_BASH_SYS_PROFILE
+      [[ -n "$ZDOTDIR" ]] && export KITTY_ORIG_ZDOTDIR="$ZDOTDIR"
+      export SHELL="$_zsh" ZDOTDIR="$_zsh_integration" KITTY_SHELL_INTEGRATION="$ksi_val"
+      exec "$_zsh" -l
+    fi
+  done
+  unset _zsh _zsh_integration
+fi
+
 # kitty.bash then sources the first of $HOME/.bash_profile, $HOME/.bash_login,
 # $HOME/.profile. Temporarily pointing HOME at ~/.kitty_dotfiles makes it pick
 # up our own .bash_profile instead of the remote one, which restores HOME.
